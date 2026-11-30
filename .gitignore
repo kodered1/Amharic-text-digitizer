@@ -19,3 +19,8 @@ build/
 *.log
 .DS_Store
 Thumbs.db
+
+# data and models live outside the repo (D:/amtrans); machine-specific Claude config
+.claude/
+data/
+runs/
