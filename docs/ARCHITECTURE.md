@@ -1,23 +1,33 @@
 # Architecture
 
-This document describes the three stages of the system (line segmentation, recognition
-and translation) and the reasons behind each design choice. Code references point to
-the functions that implement each step.
+This document describes the stages of the system (layout, line segmentation,
+recognition, translation and search) and the reasons behind each design choice. Code
+references point to the functions that implement each step.
+
+The system merges two projects: this picture translator and the Amharic text digitizer
+by our team member kodered1. The digitizer contributed the layout front end
+(`amtrans/layout.py`), the stemmer and search (`amtrans/search.py`) and the JSON API
+design; its Tesseract OCR is kept only as the evaluation baseline.
 
 ```mermaid
 flowchart TD
-    P[Picture: PIL image] --> S["split_lines()<br/>amtrans/pipeline.py"]
+    P[Picture: PIL image] --> L["text_blocks()<br/>amtrans/layout.py"]
+    L -->|text blocks in reading order| S["split_lines()<br/>amtrans/pipeline.py"]
     S -->|list of line images| R["Reader()<br/>amtrans/ocr.py"]
     R -->|list of Amharic strings| T["sentences()<br/>amtrans/translate.py"]
     T -->|sentences| J["looks_amharic()<br/>filter junk"]
     J -->|clean sentences| N["Translator()<br/>NLLB-200"]
     N --> O[English text]
     R --> A[Amharic text]
+    A --> F["term_frequencies()<br/>amtrans/search.py"]
+    F --> D[("DocStore<br/>runs/docs.json")]
+    D --> Q["rank()<br/>TF-IDF search"]
 ```
 
-The whole chain is the `Pipeline` class in [`amtrans/pipeline.py`](../amtrans/pipeline.py).
-Calling it with a PIL image returns `(amharic, english)`, and that is the function the
-Gradio app exposes.
+The chain is the `Pipeline` class in [`amtrans/pipeline.py`](../amtrans/pipeline.py).
+`Pipeline.ocr(img)` returns the recognised lines; calling the pipeline with a PIL image
+returns `(amharic, english)`. Both go through `cut(img, LAYOUT, STAMPS)`, which runs the
+layout front end (when `LAYOUT` is on) and then the line segmentation inside each block.
 
 ---
 
@@ -44,7 +54,32 @@ The smoothing window in step 7 equals the median line height. Without it, Ethiop
 letters, whose strokes often cluster at the top and bottom of the line, give two peaks
 per line.
 
-**Known limit:** single-column text only. Side-by-side text comes out as merged lines.
+On its own, `split_lines` handles single-column text only: side-by-side text comes out
+as merged lines. The layout front end below fixes that.
+
+### 1.1 Layout front end
+
+**Function:** `text_blocks(img, remove_stamps=False)` in
+[`amtrans/layout.py`](../amtrans/layout.py), called by `cut()` in
+[`amtrans/pipeline.py`](../amtrans/pipeline.py). It reuses the digitizer's layout analysis.
+
+| Step | What it does | Why |
+|---|---|---|
+| 1. Prepare | Cap the longest side at 3600 px; invert dark-mode pictures; flatten lighting (divide by a dilated, median-blurred background); deskew by projection-profile search (±12°, coarse then fine). | Same reasons as in `split_lines`, done once for the whole page. |
+| 2. Text height | The 75th percentile of connected-component heights, ignoring specks and very wide components. | Every later threshold scales with it, so the analysis works at any resolution. |
+| 3. Erase non-text | Morphological opening with long horizontal and vertical kernels removes ruling lines; components wider *and* taller than 8 text heights (frames, rings, logos, photos) are removed too. | Rules and frames would otherwise join blocks or be read as junk. |
+| 4. Find blocks | Dilate the ink with a kernel about one text height wide, take bounding boxes of the merged regions, then join single-line pieces separated by only a word gap. | A word gap is bridged; a column gutter is not. Big headings, whose word gaps are wider, are joined back by the second step. |
+| 5. Reading order | Recursive XY-cut: split by horizontal gaps first (full-width headers above columns), then by vertical gaps (columns left to right). | Multi-column pages are read column by column. |
+| 6. Crop | Each block is cropped with a margin of 0.35 text heights and passed to `split_lines`. More than 80 blocks, or none, falls back to the whole page. | The line follower then works on one column at a time. |
+
+`remove_stamps` would also whiten coloured stamps and pen marks (pixels far from the
+paper colour in LAB space). It stays off: it erases handwriting written in coloured pen
+(see [EVALUATION.md](EVALUATION.md#51-layout-front-end)).
+
+**Trade-off:** the front end narrowly failed the accuracy gate (test CER 6.25% against
+6.17%, because it splits two handwritten lines) and adds junk lines from stamps and
+signatures. It is on by decision because it reads real and multi-column documents far
+more completely. `LAYOUT = False` in `pipeline.py` turns it off.
 
 ## 2. Recognition (OCR)
 
@@ -99,7 +134,7 @@ syllable), so no shaping or reordering is needed after decoding.
 
 The evaluation (`scripts/eval_report.py`) defines a line's confidence as the mean softmax
 probability of the chosen character over the steps that output a character. It
-separates good and bad lines well. See [EVALUATION.md](EVALUATION.md#confidence-calibration).
+separates good and bad lines well. See [EVALUATION.md](EVALUATION.md#44-confidence-calibration).
 
 ## 3. Sentence handling
 
@@ -133,14 +168,54 @@ separates good and bad lines well. See [EVALUATION.md](EVALUATION.md#confidence-
 | `no_repeat_ngram_size` | 3 | Stops loops like "SHARINE SHARINE …". |
 | Truncation | 256 input tokens | Safety limit; chunking keeps real input far below it. |
 
-## 5. Application
+## 5. Search
 
-[`app.py`](../app.py) builds a Gradio `Interface` with one image input and two text
-outputs, and serves it on `http://127.0.0.1:7860`. It imports `amtrans` first, so that
-`HF_HOME` points at `D:\amtrans\hf` before any Hugging Face library reads it.
-Otherwise NLLB would download into the user profile on drive C:.
+**Code:** [`amtrans/search.py`](../amtrans/search.py), from the digitizer.
 
-## 6. Hardware constraints that shaped the design
+- **Tokenising:** split on whitespace and Ethiopic punctuation (U+1360–U+1368), keep only
+  Ethiopic letters and digits.
+- **Stop words:** 34 common function words (የ, እና, ነው, ላይ, ውስጥ, …) are dropped.
+- **Stemming:** a small dictionary of known forms first, then a syllable-aware stemmer.
+  Each fidel is treated as (consonant series, vowel order), so suffixes that fuse with
+  the stem's last vowel can be undone (መንገዶች → መንገድ, ቤቱ → ቤት). It strips prefixes
+  (የ-, ስለ-, እንደ-, እስከ-, and በ-/ለ-/ከ- only on longer words), possessive and plural
+  suffixes, accusative -ን, and the negation frame አል-/አይ- … -ም.
+- **Ranking:** term frequencies per document, `idf = log10(1 + N/df)`, TF-IDF vectors and
+  cosine similarity. The `+1` was added in the merge: plain `log10(N/df)` is 0 for a term
+  that appears in every document, so a lone document could never match. Document vectors
+  are kept by position, not by `docId`, so two documents with the same id don't collide.
+- **Store:** `DocStore` keeps filed documents (`docId`, `docName`, `ocrText`,
+  `termFrequencies`) in one JSON file, `runs/docs.json`. Writes go to a temporary file
+  first and are then renamed, so a crash never leaves a half-written store. A corrupt
+  file stops the app at start-up rather than being overwritten.
+
+## 6. Application
+
+[`app.py`](../app.py) runs one FastAPI server on `http://127.0.0.1:7860` (uvicorn), with
+the Gradio page mounted at `/` and the digitizer's JSON API alongside it:
+
+| Part | What it does |
+|---|---|
+| Translate tab | Picture → Amharic and English. The OCR text is filed in the `DocStore`, keyed by a hash of the picture's bytes, so the same picture is filed once. |
+| Search tab | Ranks the filed pictures against an Amharic query. |
+| `GET /health` | `{"status": "ok"}` |
+| `POST /api/process-ocr` | Downloads `imageUrl`, reads it with the CRNN, and returns the digitizer's JSON (`docId`, `docName`, `imageUrl`, `ocrText`, `termFrequencies`). Does not write to the store: the caller stores it, as before. |
+| `POST /api/search` | Stateless: ranks the `stored_documents` sent with the query. |
+
+- **One process, one lock:** the CRNN and NLLB share the 4 GB GPU, so a lock runs one
+  picture at a time across the page and the API. Two servers would load the models twice.
+- **Safe downloads:** `public_url()` refuses any host that resolves to a non-public
+  address (localhost, private networks, link-local cloud metadata, IPv4-mapped IPv6), and
+  `download_image()` follows redirects itself so that every hop is checked; images are
+  capped at 20 MB. Known gap: the host is resolved again for the actual request (DNS
+  rebinding), which matters only if the API is exposed beyond this machine.
+- **CORS is open,** as in the Flask version, so a browser client on another origin keeps
+  working.
+- `app.py` imports `amtrans` first, so that `HF_HOME` points at `D:\amtrans\hf` before
+  any Hugging Face library reads it. Otherwise NLLB would download into the user profile
+  on drive C:.
+
+## 7. Hardware constraints that shaped the design
 
 The development machine has a GTX 1650 with 4 GB of memory and about 6 GB free on C:.
 

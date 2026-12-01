@@ -19,7 +19,7 @@ An interactive version of these results, with charts, is published at
 | **Perfect-line rate** | Share of lines where the output equals the reference exactly. | Easy to interpret: how often no correction is needed. |
 | **Consonant CER** | CER after mapping each Ethiopic syllable to its consonant. Each consonant's 7–8 vowel forms share one Unicode block of 8, so `(code point − 0x1200) // 8` identifies the consonant. | Specific to the Ethiopic script. The gap between CER and consonant CER is errors where only the vowel form (for example በ vs ቡ) was wrong. |
 | **Edit-type mix** | Substitutions, deletions and insertions as shares of all edits, from a full alignment backtrace. | Distinguishes misreading (substitution) from dropping or hallucinating characters. |
-| **Pipeline CER** | CER when each test image first goes through the app's `split_lines` instead of straight to the model. | Measures what line segmentation costs. |
+| **Pipeline CER** | CER when each test image first goes through `split_lines` instead of straight to the model (section 5.1 adds the layout front end the app now uses). | Measures what line segmentation costs. |
 | **Mis-cut images** | Test images that `split_lines` did not cut into exactly one line. | Direct check of the segmentation step. |
 | **Confidence** | Mean softmax probability of the chosen character over output steps. | Tells whether the model knows when it is wrong. |
 | **Latency** | Wall-clock time per line. | Practicality on modest hardware. |
@@ -30,8 +30,11 @@ An interactive version of these results, with charts, is published at
 ```powershell
 python -m scripts.train_ocr --eval D:\amtrans\runs\ocr_best.pt   # CER per type (GPU batch)
 python -m scripts.eval_pipeline                                  # CER through split_lines
+python -m scripts.eval_pipeline --layout                         # ... with the layout front end (as in the app)
+python -m scripts.eval_pipeline --layout --stamps                # ... and coloured-stamp removal
 python -m scripts.eval_report                                    # every metric below, per line, as JSON
 python -m scripts.eval_translation                               # BLEU and chrF on HornMT
+python -m scripts.eval_tesseract                                 # Tesseract baseline (needs Tesseract 5 + amh)
 ```
 
 `eval_report.py` checks itself: for every line it asserts that the alignment backtrace's
@@ -214,6 +217,41 @@ Real-photo behaviour is shown in [`screenshots/`](../screenshots/): the close-up
 photo of a contract is read almost entirely correctly. The low-resolution version
 (589 px wide, about 10 px text) is not.
 
+### 5.1 Layout front end
+
+The merge added the digitizer's layout analysis in front of `split_lines` (see
+[ARCHITECTURE.md](ARCHITECTURE.md#11-layout-front-end)). It was given a gate before it
+could go into the app: test CER must not get worse, and the sample documents must read
+better side by side.
+
+| Cutting | Screenshots | Typed | Handwritten | All | Images not cut into exactly 1 line |
+|---|---|---|---|---|---|
+| `split_lines` only | 0.24% | 3.44% | 24.03% | 6.17% | 3 |
+| Layout front end + `split_lines` (**the app**) | 0.22% | 3.44% | 24.53% | 6.25% | 6 |
+| ... + coloured-stamp removal | 11.92% | 3.44% | 388.27% | 64.51% | 70 |
+
+- **Stamp removal failed outright.** It treats handwriting in coloured pen as a stamp
+  and erases most of it: handwritten lines come back as fragments, and the CER above
+  100% counts the junk inserted. It also fired on all 100 screenshots (anti-aliased text
+  has coloured fringes), and it did not fire on any of the sample photos, including the
+  stamped `samples/test_doc3.jpg`. It is off.
+- **Layout failed narrowly on the test set:** +0.08 points overall, all from handwriting,
+  where two lines were split into pieces. Screenshots improved slightly; typed lines were
+  unchanged.
+- **On real documents it reads far more.** On `samples/photo_contract_closeup.jpg` it
+  reads the whole page, including the obligations section that `split_lines` alone
+  skipped. On `samples/test_doc3.jpg` it recovers the heading, the subject line and the
+  first lines of the body. The cost is more junk lines from stamps, signatures and
+  footers: 26 of 61 lines on `test_doc3.jpg` fail the `looks_amharic` filter, against 6
+  of 31 without layout. The filter keeps them out of translation, but they reach search.
+- A synthetic two-column page (`scripts/check.py`) comes out as 6 lines with layout and
+  as 3 merged lines without.
+
+**Decision:** layout is on in the app despite missing the gate, for its coverage of real
+and multi-column documents; stamp removal is off. The single-line test set cannot show
+layout's benefit, since every test image holds one line. No full-page set with reference
+text exists yet, so the coverage gain is judged by reading, not measured.
+
 ## 6. Speed
 
 | Step | Time per line | Hardware |
@@ -222,6 +260,10 @@ photo of a contract is read almost entirely correctly. The low-resolution versio
 | Segmentation + recognition | 248 ms on average | CPU |
 | Full picture in the app, including translation | about 6 s | GPU |
 | App start-up (loading both models) | about 2 min | |
+
+These figures predate the layout front end, whose extra time per picture was not
+measured separately. Through the merged app's API, `samples/test_doc3.jpg` (OCR only, no
+translation, including the download) took about 10 s.
 
 ## 7. Translation
 
@@ -244,7 +286,42 @@ very low CER.
 
 ---
 
-## 8. Threats to validity
+## 8. Baseline: Tesseract
+
+The digitizer read pictures with Tesseract 5 (`amh` LSTM model) behind its own layout and
+cleaning pipeline. Both its pipeline and plain Tesseract were run on the same 500 test
+lines (`scripts/eval_tesseract.py`):
+
+| System | Screenshots | Typed | Handwritten | All | Time per line |
+|---|---|---|---|---|---|
+| CRNN through `split_lines` | 0.24% | 3.44% | 24.03% | **6.17%** | 0.19 s |
+| Digitizer pipeline (Tesseract `amh+eng`, layout, filters) | 37.31% | 11.92% | 91.01% | 27.94% | 0.44 s |
+| Plain Tesseract `amh`, `--psm 7` | 5.04% | 7.41% | 86.66% | 19.38% | 0.14 s |
+
+- **The CRNN wins on every text type,** and Tesseract's Amharic model is nearly unusable
+  on handwriting. This is the case for training our own recogniser.
+- **The digitizer pipeline scores below plain Tesseract** on the same images. Turning
+  its steps off one at a time on the screenshots: stamp removal cost the most (37.3% →
+  24.2% without it), then the confidence filters (→ 23.0%), then `amh+eng` instead of
+  `amh` (→ 21.2%). Deskew and block segmentation made no difference on single lines. The
+  remaining gap to plain Tesseract (5.0%) was not traced further. The pipeline also
+  returned nothing at all for 48 of the 500 lines.
+- Tesseract writes `፡፡` where the labels use `።`, which costs it a little CER that is
+  not a misreading.
+- These runs use single-line test images, which suit the CRNN's training data. The
+  digitizer pipeline was built for full pages.
+
+## 9. Search
+
+The stemmer and TF-IDF ranking come from the digitizer and were not evaluated for
+retrieval quality: there is no set of queries with relevance judgments. Checks in
+`scripts/check.py` cover only correctness (a lone document is found, duplicate ids don't
+collide, a term in every document still counts). OCR errors reach the index, so a word
+the CRNN misreads cannot be found under its correct spelling.
+
+---
+
+## 10. Threats to validity
 
 - **Small test sets per type:** 100 screenshot and 100 handwritten lines. One line is 1%
   of the perfect-line rate.
@@ -255,3 +332,6 @@ very low CER.
   lower.
 - **The CPU timings were taken while the app occupied the GPU**, so they are an upper
   bound for this machine.
+- **No full-page test set.** The layout front end's benefit on real documents was judged
+  by reading four sample pictures, not measured against reference text.
+- **Search quality is unmeasured** (section 9).

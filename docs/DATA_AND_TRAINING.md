@@ -123,6 +123,6 @@ noise.
 A manual audit of the test set found that some Fidel typed pages have their labels
 **shifted by one line**: the image `line_N` shows the text labelled `line_N−1`, and a
 page's `line_1` image may contain only a horizontal rule. Details and corrected scores
-are in [EVALUATION.md](EVALUATION.md#label-audit). The same shift very likely affects
+are in [EVALUATION.md](EVALUATION.md#3-label-audit). The same shift very likely affects
 some of the 1,200 typed training lines, which teaches the model wrong pairs. Finding
 and fixing those lines is the first item of future work.

@@ -58,7 +58,7 @@ needed to turn the output into the reference, divided by the reference length.
 ¹ A manual audit found that all 10 typed test lines with CER above 25% are
 labelling faults in the source dataset, not recognition errors: 7 have labels shifted
 by one line, and 3 images contain no text. See
-[docs/EVALUATION.md](docs/EVALUATION.md#label-audit).
+[docs/EVALUATION.md](docs/EVALUATION.md#3-label-audit).
 
 Other measured results:
 
