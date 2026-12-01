@@ -20,7 +20,7 @@ This repository merges two projects: the picture translator above and the
 [Amharic text digitizer](https://github.com/kodered1/Amharic-text-digitizer/tree/3cc03d3)
 (Tesseract OCR with layout analysis, Amharic stemming, TF-IDF search, Flask API). The
 digitizer's search and API now run on top of the CRNN; its layout analysis is in
-`amtrans/layout.py` as an optional front end, and its Tesseract OCR is kept as the
+`amtrans/layout.py` as the front end that splits pages into text blocks, and its Tesseract OCR is kept as the
 evaluation baseline.
 
 ---
@@ -65,12 +65,12 @@ Other measured results:
 | Measure | Value |
 |---|---|
 | Word error rate (all, original labels) | 13.26% |
-| CER through the full app pipeline (with line segmentation) | 6.17%: segmentation costs nothing measurable |
+| CER through the full app pipeline (layout front end + line segmentation) | 6.25%; 6.17% with line segmentation alone (`LAYOUT = False`) |
 | Translation quality, NLLB-200 on HornMT (2,030 news sentences) | BLEU 27.0, chrF 57.0 |
 | OCR speed | ~191 ms per line on CPU; about 6 s per full picture in the app, including translation |
 | Model size | 8.6 M parameters, 395-character vocabulary |
 | Tesseract baseline on the same 500 lines (`scripts.eval_tesseract`) | 27.94% CER with the digitizer's Tesseract pipeline, 19.38% with plain Tesseract `--psm 7`; handwriting 91% / 87% |
-| Layout front end (`scripts.eval_pipeline --layout`) | 6.25% CER: 0.08 points worse (two handwritten lines split), so it is off in the app; see [Limitations](#limitations) |
+| Layout front end (`scripts.eval_pipeline --layout`) | 6.25% CER: 0.08 points worse on the test lines (two handwritten lines split), but on in the app because it reads multi-column and real documents far more completely; see [Limitations](#limitations) |
 
 An interactive scorecard with every metric, charts and the hardest lines is published
 at <https://claude.ai/artifact/As5gEVE1WK7KJzxhCGHGcx> (private until shared).
@@ -142,7 +142,7 @@ flowchart LR
 | Sentence handling | [`amtrans/translate.py`](amtrans/translate.py) `sentences`, [`pipeline.py`](amtrans/pipeline.py) `looks_amharic` | Lines are rejoined and re-split at Amharic sentence ends. Sentences that are mostly non-Ethiopic (stamps, signatures, OCR junk) are skipped, because NLLB invents fluent English for garbage input. |
 | Translation | [`amtrans/translate.py`](amtrans/translate.py) `Translator` | NLLB-200 distilled 600M, beam search 4, output capped at 1.5× input length, repeated 3-grams blocked. Sentences over 80 tokens are cut at clause marks first, because NLLB drops the middle of long inputs. |
 | Search | [`amtrans/search.py`](amtrans/search.py) | From the digitizer: tokenising on whitespace and Ethiopic punctuation, Amharic stop words, a small stem dictionary plus a syllable-aware stemmer (prefixes, suffixes with vowel fusion, negation), then TF-IDF (`idf = log10(1 + N/df)`) and cosine similarity. `DocStore` keeps the filed pictures in one JSON file. |
-| Layout (optional, off) | [`amtrans/layout.py`](amtrans/layout.py) `text_blocks`, [`pipeline.py`](amtrans/pipeline.py) `cut` | From the digitizer: ruling lines, frames and logos erased, text blocks found and put in reading order by recursive XY-cut, then each block goes through the line segmentation. Switched by `LAYOUT` / `STAMPS` in `pipeline.py`. |
+| Layout | [`amtrans/layout.py`](amtrans/layout.py) `text_blocks`, [`pipeline.py`](amtrans/pipeline.py) `cut` | From the digitizer: ruling lines, frames and logos erased, text blocks found and put in reading order by recursive XY-cut, then each block goes through the line segmentation. Switched by `LAYOUT` (on) / `STAMPS` (off) in `pipeline.py`. |
 | Interface | [`app.py`](app.py) | One FastAPI server: the Gradio page (Translate and Search tabs) and the JSON API. A lock runs one picture at a time on the shared 4 GB GPU. |
 
 Full detail, including the reasoning behind each design choice, is in
@@ -219,13 +219,14 @@ not bit-for-bit deterministic, so expect small differences in the last decimal.
 
 - **Handwriting** (24.75% CER) misses its 20% target. Only 400 real handwritten training
   lines were used, against 50,000 synthetic printed ones.
-- **Single-column layout only in the app.** Side-by-side text (tables, signature blocks,
-  two columns) comes out as merged lines. The digitizer's layout front end fixes this
-  (`LAYOUT = True` in `amtrans/pipeline.py`) and reads real documents far more completely
-  (all of `samples/photo_contract_closeup.jpg`, the heading of `samples/test_doc3.jpg`),
-  but it failed the accuracy gate: test CER 6.25% against 6.17%, because it splits two
-  handwritten lines, and it adds junk lines from stamps and signatures. Its coloured-stamp
-  removal failed outright (64.5% CER): it erases handwriting written in coloured pen.
+- **The layout front end trades a little accuracy for coverage.** It keeps side-by-side
+  text apart and reads real documents far more completely (all of
+  `samples/photo_contract_closeup.jpg`, the heading of `samples/test_doc3.jpg`), but it
+  narrowly failed the accuracy gate: test CER 6.25% against 6.17%, because it splits two
+  handwritten lines. It also adds junk lines from stamps and signatures (most are kept out
+  of translation by the sentence filter). It is on by decision; `LAYOUT = False` in
+  `amtrans/pipeline.py` goes back to line segmentation alone. Its coloured-stamp removal
+  failed outright (64.5% CER: it erases handwriting written in coloured pen) and is off.
 - **Inline English** comes out garbled: the CRNN knows only 24 Latin letters. The
   digitizer's Tesseract pipeline recognised English words and dropped them; the CRNN
   cannot tell scripts apart. The sentence filter keeps most of it away from translation.
@@ -248,8 +249,8 @@ not bit-for-bit deterministic, so expect small differences in the last decimal.
 1. Audit and correct the shifted Fidel labels in the training data, then retrain.
 2. Add more real handwritten lines and handwriting-style augmentation (phase 8 in [PLAN.md](PLAN.md)).
 3. Fine-tune NLLB on in-domain Amharic–English pairs, for example to fix currency and calendar terms (phase 7).
-4. Get the layout front end through the gate (stop it splitting handwritten lines, drop
-   stamp and signature fragments), then switch it on for multi-column documents.
+4. Make the layout front end pass the gate: stop it splitting handwritten lines and drop
+   stamp and signature fragments.
 5. Use beam search with a character language model instead of greedy CTC decoding.
 
 ## Licences and credits

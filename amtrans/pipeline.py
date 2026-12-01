@@ -6,10 +6,11 @@ from PIL import Image
 # Layout front end in the app, set by the accuracy gate (scripts/eval_pipeline.py flags).
 # Gate 2026-12-01, test CER all / hand: lines only 6.17% / 24.03%; --layout 6.25% / 24.53%;
 # --layout --stamps 64.51% / 388% (stamp removal erases coloured-pen handwriting).
-# LAYOUT failed narrowly (two handwritten lines split) although it reads multi-column and
-# real documents much more completely (samples/photo_contract_closeup.jpg, test_doc3.jpg)
-# at the cost of more junk lines from stamps and signatures. STAMPS failed outright.
-LAYOUT = False
+# LAYOUT failed narrowly (two handwritten lines split) but is on by decision: it reads
+# multi-column and real documents much more completely (samples/photo_contract_closeup.jpg,
+# test_doc3.jpg), at the cost of more junk lines from stamps and signatures (looks_amharic
+# keeps most of them out of translation). STAMPS failed outright.
+LAYOUT = True
 STAMPS = False
 
 def runs(mask):
