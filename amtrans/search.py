@@ -1,18 +1,12 @@
+"""Amharic stemming and TF-IDF search over OCR'd documents (from the Tesseract digitizer).
+
+The HTTP routes live in app.py; this module is plain functions.
+"""
 import math
-import os
 import re
-import tempfile
-from pathlib import Path
 from urllib.parse import urlparse
 
 import requests
-from flask import Flask, jsonify, request
-from flask_cors import CORS
-
-from ocr import extract_amharic_text
-
-app = Flask(__name__)
-CORS(app)
 
 AMHARIC_STEMMING_DICTIONARY = {
     "ስራዎች": "ስራ",
@@ -251,11 +245,6 @@ def calculate_cosine_similarity(vec_a, vec_b):
     return dot_product / (mag_a * mag_b)
 
 
-@app.route('/health', methods=['GET'])
-def health():
-    return jsonify({"status": "ok"}), 200
-
-
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 
 
@@ -285,72 +274,21 @@ def download_image(image_url, destination):
         raise ValueError("Downloaded image is empty")
 
 
-@app.route('/api/process-ocr', methods=['POST'])
-def process_ocr():
-    """
-    Downloads a document image, runs Amharic OCR, then builds term frequencies.
-    Payload: { "docId": 1, "docName": "sample.png", "imageUrl": "https://..." }
-    Response is ready to store, and includes the extracted ocrText.
-    """
-    data = request.get_json(silent=True)
-    if not data or not data.get('imageUrl'):
-        return jsonify({"error": "Missing 'imageUrl' in request body"}), 400
 
-    doc_id = data.get('docId')
-    doc_name = data.get('docName', 'Untitled Document')
-    image_url = data['imageUrl'].strip()
-
-    image_path = None
-    try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".img") as temp_file:
-            image_path = temp_file.name
-        download_image(image_url, image_path)
-        ocr_text = extract_amharic_text(image_path)
-    except (ValueError, FileNotFoundError) as error:
-        return jsonify({"error": str(error)}), 400
-    except Exception as error:
-        return jsonify({"error": f"OCR failed: {error}"}), 500
-    finally:
-        if image_path:
-            Path(image_path).unlink(missing_ok=True)
-
-    fully_stemmed = process_text_pipeline(ocr_text)
-
-    term_frequencies = {}
-    for token in fully_stemmed:
-        term_frequencies[token] = term_frequencies.get(token, 0) + 1
-
-    storeable_payload = {
-        "docId": doc_id,
-        "docName": doc_name,
-        "imageUrl": image_url,
-        "ocrText": ocr_text,
-        "termFrequencies": term_frequencies
-    }
-
-    return jsonify(storeable_payload), 200
+def term_frequencies(text):
+    """OCR text -> {stem: count}, the form documents are stored and searched in."""
+    counts = {}
+    for token in process_text_pipeline(text):
+        counts[token] = counts.get(token, 0) + 1
+    return counts
 
 
-@app.route('/api/search', methods=['POST'])
-def search_documents():
-    """
-    Takes a query and previously stored documents, returns ranked results.
-    Payload: {
-        "query": "መኪና ቴክኖሎጂ",
-        "stored_documents": [
-           { "docId": 1, "docName": "doc1.pdf", "ocrText": "...", "termFrequencies": {...} }
-        ]
-    }
-    """
-    data = request.get_json()
-    if not data:
-        return jsonify({"error": "Invalid JSON body"}), 400
-
-    query = data.get('query', '').strip()
-    stored_docs = data.get('stored_documents', [])
-
+def rank(query, stored_docs):
+    """Stored documents ({docId, docName, ocrText, termFrequencies}) that match `query`,
+    best first, by TF-IDF cosine similarity."""
+    query = query.strip() if isinstance(query, str) else ""
     if not query or not stored_docs:
-        return jsonify({"results": []}), 200
+        return []
 
     total_documents = len(stored_docs)
 
@@ -380,7 +318,7 @@ def search_documents():
 
     fully_stemmed_query = process_text_pipeline(query)
     if not fully_stemmed_query:
-        return jsonify({"results": []}), 200
+        return []
 
     query_tf = {}
     for term in fully_stemmed_query:
@@ -403,11 +341,4 @@ def search_documents():
             })
 
     scores.sort(key=lambda x: x['similarity'], reverse=True)
-    return jsonify({"results": scores}), 200
-
-
-if __name__ == '__main__':
-    # Render (and local docker) inject PORT. Debug stays off unless FLASK_DEBUG is set.
-    port = int(os.environ.get("PORT", "5000"))
-    debug = os.environ.get("FLASK_DEBUG", "").lower() in {"1", "true", "yes"}
-    app.run(debug=debug, host="0.0.0.0", port=port)
+    return scores

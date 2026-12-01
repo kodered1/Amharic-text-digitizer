@@ -119,8 +119,12 @@ class Pipeline:
         from amtrans.translate import Translator, sentences
         self.read, self.translate, self.sentences = Reader(ckpt), Translator(), sentences
 
+    def ocr(self, img: Image.Image):
+        """Picture -> recognised Amharic lines, top to bottom."""
+        return self.read(split_lines(img))
+
     def __call__(self, img: Image.Image):
-        amharic = self.read(split_lines(img))
+        amharic = self.ocr(img)
         # skip OCR junk (stamps, signatures, merged lines): NLLB invents English for it
         sents = [s for s in self.sentences(amharic) if looks_amharic(s)]
         return "\n".join(amharic), "\n".join(self.translate(sents)) if sents else ""
