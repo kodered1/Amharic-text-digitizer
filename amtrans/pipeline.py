@@ -3,6 +3,14 @@ import cv2
 import numpy as np
 from PIL import Image
 
+# Layout front end in the app, set by the accuracy gate (scripts/eval_pipeline.py flags).
+# Gate 2026-12-01, test CER all / hand: lines only 6.17% / 24.03%; --layout 6.25% / 24.53%;
+# --layout --stamps 64.51% / 388% (stamp removal erases coloured-pen handwriting).
+# LAYOUT failed narrowly (two handwritten lines split) although it reads multi-column and
+# real documents much more completely (samples/photo_contract_closeup.jpg, test_doc3.jpg)
+# at the cost of more junk lines from stamps and signatures. STAMPS failed outright.
+LAYOUT = False
+STAMPS = False
 
 def runs(mask):
     """(start, end) of each run of True values."""
@@ -103,6 +111,16 @@ def follow_lines(g, ink, min_height=8, strips=8):
     return [band for _, band in sorted(out, key=lambda t: t[0])]
 
 
+def cut(img, layout=True, stamps=False):
+    """Picture -> line crops in reading order. With `layout`, the page is first split into
+    text blocks (amtrans/layout.py: columns, rules and logos handled) and each block is cut
+    into lines; `stamps` also erases coloured stamps first."""
+    if not layout:
+        return split_lines(img)
+    from amtrans.layout import text_blocks
+    return [line for block in text_blocks(img, remove_stamps=stamps) for line in split_lines(block)]
+
+
 def looks_amharic(s, min_letters=5, min_share=0.7):
     """At least 5 Ethiopic letters, and most non-space characters letters or digits
     (Ethiopic punctuation like ። counts against, so lines of junk and stops fail)."""
@@ -120,8 +138,8 @@ class Pipeline:
         self.read, self.translate, self.sentences = Reader(ckpt), Translator(), sentences
 
     def ocr(self, img: Image.Image):
-        """Picture -> recognised Amharic lines, top to bottom."""
-        return self.read(split_lines(img))
+        """Picture -> recognised Amharic lines, in reading order."""
+        return self.read(cut(img, LAYOUT, STAMPS))
 
     def __call__(self, img: Image.Image):
         amharic = self.ocr(img)

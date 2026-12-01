@@ -7,7 +7,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 from amtrans.ocr import CRNN, H, Charset, levenshtein, load_line
-from amtrans.pipeline import looks_amharic, split_lines
+from amtrans.pipeline import cut, looks_amharic, split_lines
 from amtrans import search
 from amtrans.search import DocStore, public_url, rank, term_frequencies
 from amtrans.translate import chunks, sentences
@@ -38,6 +38,13 @@ font = ImageFont.truetype(r"C:\Windows\Fonts\ebrima.ttf", 28)
 for y in (20, 80, 140):
     ImageDraw.Draw(page).text((20, y), "ሰላም ለዓለም ሁሉ", font=font, fill="black")
 assert len(split_lines(page)) == 3, len(split_lines(page))
+assert len(cut(page, layout=True)) == 3, len(cut(page, layout=True))
+columns = Image.new("RGB", (1000, 200), "white")                 # two columns side by side
+for x in (20, 560):
+    for y in (20, 80, 140):
+        ImageDraw.Draw(columns).text((x, y), "ሰላም ለዓለም ሁሉ", font=font, fill="black")
+assert len(cut(columns, layout=False)) == 3                        # line follower merges the columns
+assert len(cut(columns, layout=True)) == 6, len(cut(columns, layout=True))   # layout keeps them apart
 assert looks_amharic("ደካማ ቀበሌ በአህያ ይወረራል።") and looks_amharic("ብር 7,800.00/ሰባት ሺህ")
 assert not looks_amharic("3z, 3: ,: , , ,") and not looks_amharic("-ቆሞቶ ።። ል። - ከ። 1 .ም")
 

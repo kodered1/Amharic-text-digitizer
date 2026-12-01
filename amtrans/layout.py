@@ -31,10 +31,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pytesseract
+from PIL import Image
 from pytesseract import Output
-
-# One thread per Tesseract process: we run several processes in parallel ourselves.
-os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 
 log = logging.getLogger(__name__)
 
@@ -185,11 +183,11 @@ def _rotate(image, angle, fill):
                           borderMode=cv2.BORDER_CONSTANT, borderValue=fill)
 
 
-def _prepare_page(bgr):
+def _prepare_page(bgr, remove_stamps=True):
     """Return (clean grey page, ink mask): stamps removed, lighting flattened, deskewed."""
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     gray = _flatten_illumination(gray)
-    marks = _coloured_mark_mask(bgr)
+    marks = _coloured_mark_mask(bgr) if remove_stamps else None
     if marks is not None:
         # Coloured ink is bright in at least one channel, black text is dark in all three.
         # Whiten only the bright pixels so text under/through a stamp survives.
@@ -535,6 +533,9 @@ def extract_amharic_text(image_path):
     if not path.exists():
         raise FileNotFoundError(f"Document not found: {path}")
 
+    # One thread per Tesseract process: we run several processes in parallel ourselves.
+    # Set here, not at import, so importing this module for text_blocks leaves torch alone.
+    os.environ.setdefault("OMP_THREAD_LIMIT", "1")
     deadline = time.monotonic() + TIME_BUDGET_SECONDS
     _resolve_language()  # fail fast with a clear message if amh data is missing
 
@@ -564,3 +565,37 @@ def extract_amharic_text(image_path):
         texts = _ocr_whole_page(page, global_th, deadline)
 
     return "\n\n".join(texts).replace("\x0c", "").strip()
+
+
+def text_blocks(img, remove_stamps=False):
+    """PIL picture -> PIL crops of its text blocks in reading order, for the CRNN pipeline.
+
+    The same layout analysis as extract_amharic_text: lighting flattened, deskewed, ruling
+    lines / frames / logos erased, blocks ordered by recursive XY-cut (columns left to
+    right). Coloured-stamp removal is off by default: on our test set it fires on every
+    anti-aliased screenshot. Degenerate pages come back whole.
+    """
+    bgr = cv2.cvtColor(np.asarray(img.convert("RGB")), cv2.COLOR_RGB2BGR)
+    height, width = bgr.shape[:2]
+    if max(height, width) > MAX_SIDE:
+        scale = MAX_SIDE / max(height, width)
+        bgr = cv2.resize(bgr, (int(width * scale), int(height * scale)), interpolation=cv2.INTER_AREA)
+    if np.median(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)) < 128:   # dark mode: dark text on light
+        bgr = 255 - bgr
+
+    clean, ink = _prepare_page(bgr, remove_stamps)
+    global_th = _text_height(ink)
+    if global_th is None:
+        return [img]
+    work, removed = _erase_non_text(ink, global_th)
+    page = clean.copy()
+    page[removed > 0] = 255
+
+    boxes = _reading_order(_find_blocks(work, global_th), global_th)
+    if len(boxes) > MAX_BLOCKS:
+        boxes = _reading_order(_find_blocks(work, global_th, widen=2.0), global_th)
+    if not 0 < len(boxes) <= MAX_BLOCKS:
+        return [Image.fromarray(page)]
+    pad = int(0.35 * global_th)
+    return [Image.fromarray(page[max(0, y - pad):y + h + pad, max(0, x - pad):x + w + pad])
+            for x, y, w, h in boxes]
