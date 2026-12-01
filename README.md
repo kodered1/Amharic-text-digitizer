@@ -2,17 +2,26 @@
 
 A local application that takes a picture of Amharic text (a screenshot, a scanned or
 typed page, a phone photo, or handwriting) and returns the Amharic text and an English
-translation.
+translation, and keeps every picture it reads searchable.
 
-It chains three parts:
+It chains four parts:
 
 1. **Line segmentation** (OpenCV): finds and straightens each line of text in the picture.
 2. **Optical character recognition** (a CRNN trained from scratch for this project):
    reads each line image into Ethiopic characters.
 3. **Machine translation** (Meta's NLLB-200, distilled 600M, used as released):
    translates the recognised Amharic sentences into English.
+4. **Search** (from the Amharic text digitizer): an Amharic stemmer and TF-IDF ranking
+   over the recognised text, on the page's Search tab and through a JSON API.
 
 Everything runs offline on one consumer laptop (GTX 1650, 4 GB).
+
+This repository merges two projects: the picture translator above and the
+[Amharic text digitizer](https://github.com/kodered1/Amharic-text-digitizer/tree/3cc03d3)
+(Tesseract OCR with layout analysis, Amharic stemming, TF-IDF search, Flask API). The
+digitizer's search and API now run on top of the CRNN; its layout analysis is in
+`amtrans/layout.py` as an optional front end, and its Tesseract OCR is kept as the
+evaluation baseline.
 
 ---
 
@@ -60,6 +69,8 @@ Other measured results:
 | Translation quality, NLLB-200 on HornMT (2,030 news sentences) | BLEU 27.0, chrF 57.0 |
 | OCR speed | ~191 ms per line on CPU; about 6 s per full picture in the app, including translation |
 | Model size | 8.6 M parameters, 395-character vocabulary |
+| Tesseract baseline on the same 500 lines (`scripts.eval_tesseract`) | 27.94% CER with the digitizer's Tesseract pipeline, 19.38% with plain Tesseract `--psm 7`; handwriting 91% / 87% |
+| Layout front end (`scripts.eval_pipeline --layout`) | 6.25% CER: 0.08 points worse (two handwritten lines split), so it is off in the app; see [Limitations](#limitations) |
 
 An interactive scorecard with every metric, charts and the hardest lines is published
 at <https://claude.ai/artifact/As5gEVE1WK7KJzxhCGHGcx> (private until shared).
@@ -90,10 +101,24 @@ Running the app needs the trained checkpoint at `D:\amtrans\runs\ocr_best.pt`.
 On first start the app downloads NLLB-200 (about 2.5 GB) into `D:\amtrans\hf`; after
 that, startup takes about 2 minutes while the models load.
 
-**Using it:** drop a picture onto the page and press Submit. The left box shows the
-recognised Amharic, line by line, and the right box shows the English translation.
-Example pictures are in [`samples/`](samples/), and screenshots of the app working on
-them are in [`screenshots/`](screenshots/).
+**Using it:** on the **Translate** tab, drop a picture onto the page and press Submit.
+The left box shows the recognised Amharic, line by line, and the right box shows the
+English translation. Every picture read this way is filed in `D:\amtrans\runs\docs.json`
+(the same picture twice is filed once), and the **Search** tab ranks those pictures
+against an Amharic query. Example pictures are in [`samples/`](samples/), and
+screenshots of the app working on them are in [`screenshots/`](screenshots/).
+
+**JSON API** (same requests and responses as the digitizer's Flask API, now on port 7860):
+
+| Route | Request | Response |
+|---|---|---|
+| `GET /health` | | `{"status": "ok"}` |
+| `POST /api/process-ocr` | `{"docId", "docName", "imageUrl"}` | `{"docId", "docName", "imageUrl", "ocrText", "termFrequencies"}` |
+| `POST /api/search` | `{"query", "stored_documents": [ {"docId", "docName", "ocrText", "termFrequencies"} ]}` | `{"results": [ {"docId", "docName", "similarity", "content"} ]}` |
+
+`imageUrl` must be a public http(s) address: localhost, private networks and link-local
+(cloud metadata) addresses are refused, on every redirect too. The API does not write to
+`docs.json`; the caller stores the response, as before.
 
 ---
 
@@ -116,7 +141,9 @@ flowchart LR
 | Recognition | [`amtrans/ocr.py`](amtrans/ocr.py) | CRNN: 7 convolution layers reduce a 48-px-high line to a sequence of feature columns, a 2-layer bidirectional LSTM reads them, and CTC greedy decoding outputs characters. |
 | Sentence handling | [`amtrans/translate.py`](amtrans/translate.py) `sentences`, [`pipeline.py`](amtrans/pipeline.py) `looks_amharic` | Lines are rejoined and re-split at Amharic sentence ends. Sentences that are mostly non-Ethiopic (stamps, signatures, OCR junk) are skipped, because NLLB invents fluent English for garbage input. |
 | Translation | [`amtrans/translate.py`](amtrans/translate.py) `Translator` | NLLB-200 distilled 600M, beam search 4, output capped at 1.5× input length, repeated 3-grams blocked. Sentences over 80 tokens are cut at clause marks first, because NLLB drops the middle of long inputs. |
-| Interface | [`app.py`](app.py) | Gradio page: one image input, two text outputs. |
+| Search | [`amtrans/search.py`](amtrans/search.py) | From the digitizer: tokenising on whitespace and Ethiopic punctuation, Amharic stop words, a small stem dictionary plus a syllable-aware stemmer (prefixes, suffixes with vowel fusion, negation), then TF-IDF (`idf = log10(1 + N/df)`) and cosine similarity. `DocStore` keeps the filed pictures in one JSON file. |
+| Layout (optional, off) | [`amtrans/layout.py`](amtrans/layout.py) `text_blocks`, [`pipeline.py`](amtrans/pipeline.py) `cut` | From the digitizer: ruling lines, frames and logos erased, text blocks found and put in reading order by recursive XY-cut, then each block goes through the line segmentation. Switched by `LAYOUT` / `STAMPS` in `pipeline.py`. |
+| Interface | [`app.py`](app.py) | One FastAPI server: the Gradio page (Translate and Search tabs) and the JSON API. A lock runs one picture at a time on the shared 4 GB GPU. |
 
 Full detail, including the reasoning behind each design choice, is in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -126,15 +153,18 @@ Full detail, including the reasoning behind each design choice, is in
 ## Repository layout
 
 ```
-app.py                     Gradio web app (entry point)
+app.py                     Web page and JSON API on one server (entry point)
 requirements.txt           Python dependencies (install CUDA torch first)
 PLAN.md                    Project plan, phase log and risk register
 Report.pdf                 Project report
+Dockerfile, .dockerignore  From the digitizer; predates the merge and no longer builds (deployment undecided)
 amtrans/                   The application package
   __init__.py              Data paths, TSV helpers; sets the Hugging Face cache location
-  pipeline.py              Line segmentation, junk filter, end-to-end Pipeline class
+  pipeline.py              Line segmentation, optional layout front end, junk filter, Pipeline class
   ocr.py                   CRNN model, line preprocessing, CTC decoding, Reader class
   translate.py             Sentence splitting, long-sentence chunking, NLLB Translator
+  search.py                Amharic stemmer, TF-IDF search, safe image download, DocStore (digitizer)
+  layout.py                Layout analysis and the Tesseract OCR baseline (digitizer)
 scripts/                   Data building, training and evaluation (run with python -m scripts.<name>)
   check.py                 Smoke test of the logic pieces
   download_fidel.py        Fetch a subset of the Fidel dataset with HTTP range requests
@@ -143,9 +173,10 @@ scripts/                   Data building, training and evaluation (run with pyth
   synth_lines.py           Generate 50,000 synthetic training lines in 5 Ethiopic fonts
   build_splits.py          Merge all sources into train/test splits and build the charset
   train_ocr.py             Train the CRNN; --eval reports test CER for a checkpoint
-  eval_pipeline.py         Test CER through the app's own line segmentation
+  eval_pipeline.py         Test CER through the app's own line segmentation (--layout, --stamps)
   eval_report.py           Per-line results (JSON) for the evaluation scorecard
   eval_translation.py      BLEU and chrF of NLLB on HornMT
+  eval_tesseract.py        Tesseract baseline CER on the same test set
 samples/                   Example input pictures
 screenshots/               The app working on the samples
 docs/                      Detailed documentation
@@ -175,6 +206,8 @@ development machine (GTX 1650 4 GB, i5-10500H, 24 GB RAM).
 | 9. Test CER | `python -m scripts.train_ocr --eval D:\amtrans\runs\ocr_best.pt` | ~1 min | CER per text type |
 | 10. Pipeline CER | `python -m scripts.eval_pipeline` | minutes | CER through the line segmentation |
 | 11. Scorecard data | `python -m scripts.eval_report` | ~4 min (CPU) | `runs\eval\*.json` |
+| 12. Layout gate | `python -m scripts.eval_pipeline --layout` (and `--layout --stamps`) | minutes | CER with the layout front end |
+| 13. Tesseract baseline | `python -m scripts.eval_tesseract` | ~5 min | needs Tesseract 5 + `amh.traineddata` (`TESSDATA_PREFIX`) |
 
 Seeds are fixed (`random.seed(0)`, `torch.manual_seed(0)` in training; fixed seeds in
 data generation), so the splits and synthetic data are reproducible. GPU training is
@@ -186,8 +219,18 @@ not bit-for-bit deterministic, so expect small differences in the last decimal.
 
 - **Handwriting** (24.75% CER) misses its 20% target. Only 400 real handwritten training
   lines were used, against 50,000 synthetic printed ones.
-- **Single-column layout only.** Side-by-side text (tables, signature blocks, two
-  columns) comes out as merged lines.
+- **Single-column layout only in the app.** Side-by-side text (tables, signature blocks,
+  two columns) comes out as merged lines. The digitizer's layout front end fixes this
+  (`LAYOUT = True` in `amtrans/pipeline.py`) and reads real documents far more completely
+  (all of `samples/photo_contract_closeup.jpg`, the heading of `samples/test_doc3.jpg`),
+  but it failed the accuracy gate: test CER 6.25% against 6.17%, because it splits two
+  handwritten lines, and it adds junk lines from stamps and signatures. Its coloured-stamp
+  removal failed outright (64.5% CER): it erases handwriting written in coloured pen.
+- **Inline English** comes out garbled: the CRNN knows only 24 Latin letters. The
+  digitizer's Tesseract pipeline recognised English words and dropped them; the CRNN
+  cannot tell scripts apart. The sentence filter keeps most of it away from translation.
+- **Deployment is undecided.** The app runs locally; the digitizer's Dockerfile (Render)
+  predates the merge and no longer builds.
 - **Low-resolution pictures** (text under about 12 px tall, e.g.
   `samples/photo_contract.jpg`) are read poorly. The original photo works far better
   than a screenshot of it.
@@ -205,7 +248,8 @@ not bit-for-bit deterministic, so expect small differences in the last decimal.
 1. Audit and correct the shifted Fidel labels in the training data, then retrain.
 2. Add more real handwritten lines and handwriting-style augmentation (phase 8 in [PLAN.md](PLAN.md)).
 3. Fine-tune NLLB on in-domain Amharic–English pairs, for example to fix currency and calendar terms (phase 7).
-4. Add a column/layout detector for multi-column documents.
+4. Get the layout front end through the gate (stop it splitting handwritten lines, drop
+   stamp and signature fragments), then switch it on for multi-column documents.
 5. Use beam search with a character language model instead of greedy CTC decoding.
 
 ## Licences and credits
@@ -217,4 +261,5 @@ not bit-for-bit deterministic, so expect small differences in the last decimal.
 | NLLB-200 distilled 600M ([facebook/nllb-200-distilled-600M](https://huggingface.co/facebook/nllb-200-distilled-600M)) | CC-BY-NC 4.0 |
 | Amharic Wikipedia text | CC BY-SA 4.0 |
 | Fonts: Noto Sans/Serif Ethiopic, Abyssinica SIL, Menbere | SIL Open Font License |
-| PyTorch, OpenCV, Transformers, Gradio | BSD / Apache 2.0 |
+| Amharic text digitizer ([kodered1/Amharic-text-digitizer](https://github.com/kodered1/Amharic-text-digitizer)): layout analysis, stemmer, search, API design | by our team member kodered1 |
+| PyTorch, OpenCV, Transformers, Gradio, FastAPI, Tesseract (baseline only) | BSD / MIT / Apache 2.0 |

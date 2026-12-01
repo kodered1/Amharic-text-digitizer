@@ -81,6 +81,7 @@ python app.py                           # phase 6: http://127.0.0.1:7860
 | 6 | Pipeline and app | ✅ Runs at http://127.0.0.1:7860. `samples\wiki_page.png` (5 held-out lines): OCR exact, about 6 s per picture. Startup takes about 2 min to load the models. NLLB now runs fp32 (3.4× faster than fp16 on this GPU) |
 | 7 | Improve: more Fidel lines, fine-tune NLLB on in-domain pairs if chrF is weak | Later |
 | 8 | Handwriting focus | Later |
+| 9 | Merge with the Tesseract digitizer (kodered1) | ✅ 2026-12-01, branch `merge`. Their search and JSON API run on the CRNN on one server (:7860); search bugs fixed (idf, duplicate ids, URL download to private addresses); Search tab with `runs\docs.json`. Their layout front end is in but off: test CER 6.25% vs 6.17% (`eval_pipeline --layout`); stamp removal 64.5%. Tesseract baseline 27.9% / 19.4% (`eval_tesseract`). Deployment undecided |
 
 ## 5. Targets (test CER = character edits / reference characters)
 
