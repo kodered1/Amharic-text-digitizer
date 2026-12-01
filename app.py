@@ -2,7 +2,8 @@
 
     python app.py            # then open http://127.0.0.1:7860
 
-Page: Translate tab (picture -> Amharic + English).
+Page: Translate tab (picture -> Amharic + English, filed in runs/docs.json) and
+Search tab (TF-IDF search over the filed pictures).
 API, same JSON as the earlier Flask digitizer:
     GET  /health
     POST /api/process-ocr   {"docId", "docName", "imageUrl"} -> {..., "ocrText", "termFrequencies"}
@@ -10,6 +11,7 @@ API, same JSON as the earlier Flask digitizer:
 """
 from amtrans import RUNS   # first: sets HF_HOME to D: before huggingface_hub (via gradio) reads it
 
+import hashlib
 import tempfile
 import threading
 from pathlib import Path
@@ -26,6 +28,7 @@ from amtrans import search
 from amtrans.pipeline import Pipeline
 
 pipe = Pipeline(RUNS / "ocr_best.pt")
+store = search.DocStore(RUNS / "docs.json")
 gpu = threading.Lock()   # one picture at a time: the CRNN and NLLB share a 4 GB GPU
 
 
@@ -41,10 +44,20 @@ def load(path):
 
 
 def translate(path):
+    """Translate tab: also files the OCR text in the store, keyed by the picture's content."""
     if not path:
         return "", ""
     with gpu:
-        return pipe(load(path))
+        amharic, english = pipe(load(path))
+    if amharic.strip():
+        store.add({"docId": hashlib.sha1(Path(path).read_bytes()).hexdigest()[:12], "docName": Path(path).name,
+                   "ocrText": amharic, "termFrequencies": search.term_frequencies(amharic)})
+    return amharic, english
+
+
+def find(query):
+    """Search tab: rows of (document, score, start of its text)."""
+    return [[r["docName"], r["similarity"], r["content"][:200]] for r in search.rank(query, store.docs)]
 
 
 def ocr_url(url):
@@ -65,6 +78,11 @@ with gr.Blocks(title="Amharic picture translator") as demo:
             amharic = gr.Textbox(label="Amharic (OCR)")
             english = gr.Textbox(label="English")
         submit.click(translate, image, [amharic, english])
+    with gr.Tab("Search"):
+        gr.Markdown("Searches every picture translated on the Translate tab.")
+        query = gr.Textbox(label="Search Amharic text", submit_btn=True)
+        results = gr.Dataframe(headers=["Document", "Score", "Text"], interactive=False, wrap=True)
+        query.submit(find, query, results)
 
 
 api = FastAPI()

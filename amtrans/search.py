@@ -1,10 +1,16 @@
 """Amharic stemming and TF-IDF search over OCR'd documents (from the Tesseract digitizer).
 
-The HTTP routes live in app.py; this module is plain functions.
+The HTTP routes live in app.py; this module is plain functions plus the document store.
 """
+import ipaddress
+import json
 import math
+import os
 import re
-from urllib.parse import urlparse
+import socket
+import threading
+from pathlib import Path
+from urllib.parse import urljoin, urlparse
 
 import requests
 
@@ -248,14 +254,46 @@ def calculate_cosine_similarity(vec_a, vec_b):
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 
 
-def download_image(image_url, destination):
-    """Download an http(s) image to a local file, with a size cap."""
-    parsed = urlparse(image_url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError("imageUrl must be an http or https URL")
+MAX_REDIRECTS = 5
 
+
+def public_url(url):
+    """Raise ValueError unless `url` is http(s) and its host resolves only to public
+    addresses, so the server can't be made to fetch localhost, the LAN or cloud metadata."""
     try:
-        response = requests.get(image_url, stream=True, timeout=30)
+        parsed = urlparse(url)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError as error:
+        raise ValueError("imageUrl must be an http or https URL") from error
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("imageUrl must be an http or https URL")
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, port, proto=socket.IPPROTO_TCP)
+    except (socket.gaierror, UnicodeError) as error:
+        raise ValueError(f"Could not resolve host: {parsed.hostname}") from error
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        if getattr(ip, "ipv4_mapped", None):
+            ip = ip.ipv4_mapped
+        if not ip.is_global:
+            raise ValueError("imageUrl must point to a public internet address")
+
+
+def download_image(image_url, destination):
+    """Download an http(s) image to a local file, with a size cap. Every redirect hop
+    is checked with public_url."""
+    # shortcut: requests resolves the host again after the check (DNS rebinding window);
+    # pin the checked IP if this API is ever exposed beyond this machine.
+    try:
+        for _ in range(MAX_REDIRECTS + 1):
+            public_url(image_url)
+            response = requests.get(image_url, stream=True, timeout=30, allow_redirects=False)
+            if not response.is_redirect:
+                break
+            image_url = urljoin(image_url, response.headers["location"])
+            response.close()
+        else:
+            raise ValueError("Too many redirects")
         response.raise_for_status()
     except requests.RequestException as error:
         raise ValueError(f"Could not download image: {error}") from error
@@ -273,6 +311,24 @@ def download_image(image_url, destination):
     if size == 0:
         raise ValueError("Downloaded image is empty")
 
+
+class DocStore:
+    """Processed documents ({docId, docName, ocrText, termFrequencies}) in one JSON file.
+    A docId that is added again replaces the old entry."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.lock = threading.Lock()
+        # a corrupt file raises here rather than being silently overwritten
+        self.docs = json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else []
+
+    def add(self, doc):
+        with self.lock:
+            self.docs = [d for d in self.docs if d["docId"] != doc["docId"]] + [doc]
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.docs, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self.path)   # atomic: a crash never leaves a half-written store
 
 
 def term_frequencies(text):
@@ -302,19 +358,20 @@ def rank(query, stored_docs):
         df = document_frequency.get(term, 0)
         if df == 0 or total_documents == 0:
             return 0.0
-        return math.log10(total_documents / df)
+        # +1: plain log10(N/df) is 0 for a term in every document, so a lone document never matched
+        return math.log10(1 + total_documents / df)
 
     def calculate_tfidf(tf, term):
         return tf * calculate_idf(term)
 
-    document_tfidf_vectors = {}
+    # one vector per document by position, not by docId: two documents may share an id
+    document_tfidf_vectors = []
     for doc in stored_docs:
-        doc_id = doc.get('docId')
         tfs = doc.get('termFrequencies', {})
         doc_vector = {}
         for term, tf in tfs.items():
             doc_vector[term] = calculate_tfidf(tf, term)
-        document_tfidf_vectors[doc_id] = doc_vector
+        document_tfidf_vectors.append(doc_vector)
 
     fully_stemmed_query = process_text_pipeline(query)
     if not fully_stemmed_query:
@@ -327,9 +384,8 @@ def rank(query, stored_docs):
     query_vector = {term: calculate_tfidf(tf, term) for term, tf in query_tf.items()}
 
     scores = []
-    for doc in stored_docs:
+    for doc, doc_vector in zip(stored_docs, document_tfidf_vectors):
         doc_id = doc.get('docId')
-        doc_vector = document_tfidf_vectors.get(doc_id, {})
         similarity = calculate_cosine_similarity(query_vector, doc_vector)
 
         if similarity > 0:
